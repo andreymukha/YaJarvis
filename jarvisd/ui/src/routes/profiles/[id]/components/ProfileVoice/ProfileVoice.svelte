@@ -52,7 +52,7 @@
   import styles from "./ProfileVoice.module.css";
   import { ageRanges, searchVoices, voiceAge } from "./voiceSearch.js";
 
-  let { initial, onedit, previewModels, dirty = false, profileId = "" } = $props();
+  let { initial, profile, onedit, previewModels, dirty = false, profileId = "" } = $props();
   const controller = new AbortController();
   const { signal } = controller;
   const initialProfile = untrack(() => initial);
@@ -106,7 +106,14 @@
   let noneTts = $derived(classic && ttsProvider === "none");
   let pluginTts = $derived(classic && !eleven && !noneTts && ttsProvider !== "openai");
   let pluginVoicesState = $derived(pluginVoices.get(ttsProvider));
-  let selected = $derived(classic || eleven ? draft.ttsVoice : draft.voice);
+  let configuredModel;
+  let provider = $derived(S.realtime_plugins?.find(item => item.id === engine));
+  let model = $derived(provider?.catalogue?.models.find(item => item.id === profile.live_model));
+  let availableVoices = $derived(provider?.catalogue?.voices[model?.voices]?.items || []);
+  let query = $state("");
+  let matching = $derived(availableVoices.filter(item =>
+    (item.name + " " + item.id).toLowerCase().includes(query.trim().toLowerCase())));
+  let selected = $derived(provider ? profile.voice : classic || eleven ? draft.ttsVoice : draft.voice);
   let groups = $derived(voiceGroups(S, classic ? ttsProvider : engine).map((group) => ({
     name: group.name,
     items: group.voices.map((item) => ({ id: item.ID, name: item.name || item.ID, note: item.Note })),
@@ -157,8 +164,10 @@
     };
   });
 
-  export function configure(nextEngine, provider, available, optionsExist) {
-    if (engine !== nextEngine || ttsProvider !== provider || !available) {
+  export function configure(nextEngine, provider, available, optionsExist, modelId) {
+    if (engine !== nextEngine || ttsProvider !== provider || !available || configuredModel !== modelId) {
+      query = "";
+      configuredModel = modelId;
       previewRequest?.abort();
       if (previewRequest) void api("POST", "/api/preview/cancel", {}).catch(() => {});
       clearInterval(previewTimer);
@@ -171,7 +180,7 @@
     ttsProvider = provider;
     ready = available;
     hasOptions = optionsExist;
-    if (!available) return;
+    if (!available || S.realtime_plugins?.some(p => p.id === nextEngine)) return;
     if (nextEngine === "classic" || nextEngine === "eleven_realtime") {
       choose(ttsSelections.get(provider) || "", false);
     }
@@ -186,6 +195,7 @@
       void loadPluginVoices(provider);
       return;
     }
+    draft.voice = profile.voice;
     selectDefaultVoice(false);
   }
 
@@ -233,6 +243,10 @@
   }
 
   function choose(id, dirty = true) {
+    if (provider) {
+      onedit({ voice: id }, dirty);
+      return;
+    }
     if (engine === "classic" || engine === "eleven_realtime") {
       ttsSelections.set(ttsProvider, id);
       if (draft.ttsVoice === id) return;
@@ -476,6 +490,7 @@
     {#each items.filter(item => item.id === selected) as item (item.id)}
       <div class="row">
         {#if more}<span class={styles.currentVoice}>{item.name}</span>{/if}
+        {#if !provider}
         <button class="ib {styles.action}" type="button" data-play={item.id}
           title={previewVoice === item.id ? (previewPhase === "playing" ? "Говорит на колонке" : "Готовлю образец на колонке…") : "Послушать на колонке"}
           aria-label={previewVoice === item.id ? (previewPhase === "playing" ? "Воспроизводится голос " : "Готовится голос ") + item.name : "Послушать голос " + item.name} aria-busy={previewVoice === item.id}
@@ -488,6 +503,7 @@
             {@html icon("play", "solid")}
           {/if}
         </button>
+        {/if}
         {#if item.liked}
           <button class="ib liked {styles.action}" type="button" title="Убрать из понравившихся"
             aria-label={"Убрать из понравившихся " + item.name} disabled={likeBusy} onclick={() => toggleLike(item.id)}>
@@ -514,7 +530,9 @@
 <section class="sec" id="profile-voice">
   <div class="sec-h">
     <h2>Голос</h2>
-    {#if engine === "chatgpt"}
+    {#if provider}
+      <p>Голос сохраняется у этого ассистента.</p>
+    {:else if engine === "chatgpt"}
       <p>Первую пробу колонка запрашивает у GPT-Live в рамках лимитов подписки. Повторно она воспроизводит сохранённый образец.</p>
     {:else if gemini}
       <p>Послушайте голос на колонке. Пробу выбранного голоса колонка сохраняет для повторного воспроизведения.</p>
@@ -526,6 +544,30 @@
     <div id="voices" class="vgroups">
       {#if !ready}
         <p class="note">{hasOptions ? "Выберите движок в разделе «Мозг»." : "Голос появится после настройки плагина."}</p>
+      {:else if provider}
+        {#if !provider.running}
+          <p class="note">Провайдер выключен.</p>
+        {:else if !provider.catalogue}
+          <p class="note">Голос настраивается в подключении плагина.</p>
+        {:else if !model}
+          <p class="note">Выберите доступную модель.</p>
+        {:else if !availableVoices.length}
+          <p class="note">У этой модели нет выбора голоса.</p>
+        {:else}
+          <div class="vgroup">
+            {#if availableVoices.length > 10}
+              <input aria-label="Поиск голоса" type="search" bind:value={query} placeholder="Имя или ID голоса" />
+            {/if}
+            {#if !availableVoices.some(item => item.id === selected)}
+              <p class="note">Прежний голос недоступен. Выберите совместимый голос.</p>
+            {/if}
+            {#if matching.length}
+              {@render options(matching)}
+            {:else}
+              <p class="note">Голос не найден.</p>
+            {/if}
+          </div>
+        {/if}
       {:else if eleven}
         {#if elevenLoading}
           <p class="note" role="status">Загружаю голоса вашего аккаунта ElevenLabs…</p>

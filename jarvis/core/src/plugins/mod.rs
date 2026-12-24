@@ -3,6 +3,7 @@
 
 pub mod catalog;
 pub mod card;
+pub mod realtime;
 pub mod wake_access;
 pub mod coresvc;
 pub mod install;
@@ -107,6 +108,8 @@ pub struct Setting {
     pub section: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub option_ids: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub columns: Vec<SettingColumn>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -423,6 +426,8 @@ pub struct Manifest {
     pub provides: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub settings: Vec<Setting>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub realtime: Option<realtime::Catalogue>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<card::CardAction>,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -618,6 +623,7 @@ impl Manifest {
         }
         card::validate(&self.actions)?;
         validate_settings(&self.settings, 0)?;
+        self.validate_realtime()?;
         if self.name.trim().is_empty() {
             return Err("у плагина нет name".into());
         }
@@ -1362,6 +1368,7 @@ impl Host {
             let settings = g.settings_of(id);
             (m, dir, settings)
         };
+        let mut initial = None;
         let res: Result<Runtime, String> = match m.kind.as_str() {
             "rust" if modules::built_in(&m.id) => {
                 if self.official(id) {
@@ -1370,7 +1377,12 @@ impl Host {
                     Err("Это имя зарезервировано для официального плагина".into())
                 }
             }
-            "rust" => process::Process::start(&m, &dir, Arc::downgrade(self), (self.hooks.info)(), settings).await.map(Runtime::Process),
+            "rust" => {
+                if m.api == process::RPC_API as i64 {
+                    initial = Some(settings.clone());
+                }
+                process::Process::start(&m, &dir, Arc::downgrade(self), (self.hooks.info)(), settings).await.map(Runtime::Process)
+            }
             "module" => {
                 #[cfg(feature = "native-plugins")]
                 let custom = native_addon::entries().find(|(manifest, _)| manifest.id == id).map(|(_, entry)| entry);
@@ -1394,6 +1406,16 @@ impl Host {
             k => Err(format!("неизвестный вид плагина {k}")),
         };
         let mut g = self.inner.lock().unwrap();
+        // Settings can change during init, including a start deferred until the
+        // network is ready. Queue configure before publishing the RPC peer.
+        if let (Ok(Runtime::Process(process)), Some(initial)) = (&res, initial)
+            && g.plugins.contains_key(id)
+        {
+            let current = g.settings_of(id);
+            if current != initial {
+                process.configure(current);
+            }
+        }
         let Some(p) = g.plugins.get_mut(id) else { return };
         match res {
             Ok(rt) => {
@@ -1582,6 +1604,7 @@ impl Host {
                 "id": plugin.manifest.id,
                 "name": plugin.manifest.name,
                 "running": plugin.rt.as_ref().is_some_and(Runtime::running),
+                "catalogue": installed.state.get(&plugin.manifest.id).and_then(|st| plugin.manifest.catalogue(&st.settings)),
             }))
             .collect()
     }
@@ -1915,6 +1938,10 @@ impl Host {
             let mut g = self.inner.lock().unwrap();
             let Some(p) = g.plugins.get(id) else { return Err("нет такого плагина".into()) };
             let defs = p.manifest.settings.clone();
+            let catalogue = p.manifest.realtime.clone();
+            if catalogue.as_ref().is_some_and(|c| input.keys().any(|key| c.owns(key))) {
+                return Err("Настройки разговора находятся в профиле ассистента".into());
+            }
             let conditional = defs.iter().any(|s| !s.visible_if.is_empty() || !s.required_if.is_empty());
             let mut updates = Vec::new();
             for s in &defs {
@@ -1959,7 +1986,12 @@ impl Host {
                         return Err(format!("Поле «{}» сейчас скрыто", setting_title(s)));
                     }
                 }
-                validate_candidate(&defs, &candidate)?;
+                // The connection must not require fields owned by the profile.
+                for field in &defs {
+                    if !catalogue.as_ref().is_some_and(|c| c.owns(&field.key)) {
+                        validate_candidate(std::slice::from_ref(field), &candidate)?;
+                    }
+                }
             }
             let st = g.state_mut(id);
             for (k, val) in updates {
@@ -1970,7 +2002,14 @@ impl Host {
             }
             self.save(&g);
             let rt = g.plugins.get(id).and_then(|p| p.rt.clone());
-            (g.settings_of(id), rt)
+            let settings = g.settings_of(id);
+            // Enqueue in the same order as the writes. Process::configure
+            // never waits for the peer while holding the registry lock.
+            if let Some(Runtime::Process(process)) = &rt {
+                process.configure(settings);
+                return Ok(());
+            }
+            (settings, rt)
         };
         if let Some(rt) = rt {
             rt.configure(settings);
@@ -2110,7 +2149,12 @@ impl Host {
                         vals.insert(s.key.clone(), format!("•••{tail}").into());
                     }
                 }
-                rows.push((p.manifest.clone(), st, p.rt.clone(), p.err.clone(), p.dir.clone(), vals));
+                let mut manifest = p.manifest.clone();
+                if let Some(c) = manifest.realtime.take() {
+                    manifest.settings.retain(|f| !c.owns(&f.key));
+                    vals.retain(|k,_| !c.owns(k));
+                }
+                rows.push((manifest, st, p.rt.clone(), p.err.clone(), p.dir.clone(), vals));
             }
         }
         let mut out: Vec<Value> = rows

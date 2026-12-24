@@ -334,6 +334,8 @@ strip = true
 
 Дополнение API 2 — [SETTINGS-CONDITIONS](SETTINGS-CONDITIONS.ru.md).
 
+Дополнение API 2 — [REALTIME-PROFILES](REALTIME-PROFILES.ru.md).
+
 ### Супервизор и вывод аудио (`0.11.0+`)
 - Рабочая директория (`std::env::current_dir()`): `/data/opt/jarvisd/plugins/<id>/data`. Всё в `./` сохраняется при обновлениях.
 - Остальные файлы из ZIP лежат в родительской директории (`current_dir().parent()`) с правами `0644`.

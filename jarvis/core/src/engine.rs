@@ -3034,7 +3034,12 @@ impl Engine {
             text = text.replacen("Ты — Джарвис", &format!("Ты — «{phrase}»"), 1);
         }
         let persona = text.clone();
-        let n = lang_name(&s.language);
+        let language = if p.realtime_options.is_some() {
+            self.host.profile_language(p, &s.language)
+        } else {
+            s.language.clone()
+        };
+        let n = lang_name(&language);
         if !n.is_empty() {
             text += &format!(
                 "\n\nХозяин всегда говорит на {n} языке. Понимай его речь как {n}, даже если она звучит неразборчиво или похоже на другой язык, и отвечай только на {n}."
@@ -3204,7 +3209,9 @@ impl Engine {
                     instructions: self.instructions_with_wake(s, p, phrase),
                     voice: p.voice.clone(),
                     model: p.live_model.clone(),
-                    language: "ru".into(),
+                    options: self.host.profile_options(p),
+                    web_search: p.web_search,
+                    language: self.host.profile_language(p, &s.language),
                     speaker,
                 },
             );

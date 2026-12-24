@@ -46,6 +46,8 @@ pub struct Open {
     pub voice: String,
     pub model: String,
     pub language: String,
+    pub options: Result<Option<serde_json::Map<String, Value>>, String>,
+    pub web_search: bool,
     pub speaker: Option<crate::bio::Speaker>,
 }
 
@@ -115,6 +117,13 @@ impl PluginVoice {
     }
 
     async fn run(self: Arc<Self>, o: Open, started: SyncSender<Result<(), String>>) {
+        let options = match o.options {
+            Ok(options) => options,
+            Err(e) => {
+                let _ = started.send(Err(e));
+                return self.finish();
+            }
+        };
         let n = match o.host.realtime_provider(&self.plugin) {
             Ok(n) => n,
             Err(e) => {
@@ -127,19 +136,19 @@ impl PluginVoice {
         let (context, tools) = self.tools.prepare_except(Some(&self.plugin)).await;
         let mut instructions = if context.is_empty() { o.instructions } else { format!("{}\n{context}", o.instructions) };
         instructions.push_str(&crate::bio::speaker_note(o.speaker).await);
-        let open = n.request(
-            "realtime.open",
-            json!({
-                "id": self.id,
-                "instructions": instructions,
-                "voice": o.voice,
-                "model": o.model,
-                "language": o.language,
-                "input_rate": 16000,
-                "tools": tools,
-            }),
-            OPEN_TIMEOUT,
-        );
+        let mut params = json!({
+            "id": self.id,
+            "instructions": instructions,
+            "voice": o.voice,
+            "model": o.model,
+            "language": o.language,
+            "input_rate": 16000,
+            "tools": tools,
+        });
+        if let Some(options) = options {
+            params["profile"] = json!({"options":options,"web_search":o.web_search});
+        }
+        let open = n.request("realtime.open", params, OPEN_TIMEOUT);
         let res = tokio::select! {
             r = open => r,
             _ = self.wake.notified() => Err("разговор отменён".into()),

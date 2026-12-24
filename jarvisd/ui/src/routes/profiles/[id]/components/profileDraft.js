@@ -3,6 +3,22 @@ import { isClassicProfile, profileWakeWords, voiceEnabled } from "#state/panelSt
 export const builtInLlm = ["", "openai", "chatgpt", "gemini", "grok", "local"];
 export const usesOpenAiModel = (engine) => ["", "openai", "chatgpt"].includes(engine);
 
+// Only a saved options object opts a profile into per-assistant settings.
+// Older profiles start from the provider's effective selections, never the
+// placeholder voice/model previously written by a different engine.
+export function realtimeDraft(catalogue, modelId = catalogue.model, prior = {}) {
+  const model = catalogue.models.find(m => m.id === modelId);
+  const voices = catalogue.voices[model?.voices];
+  const compatible = voices?.items.some(item => item.id === prior.voice);
+  return {
+    live_model: modelId,
+    voice: compatible ? prior.voice : voices?.selected ?? "",
+    web_search: model?.web_search ? prior.web_search ?? catalogue.search[modelId] : false,
+    realtime_options: Object.fromEntries((model?.fields || []).map(key =>
+      [key, prior.realtime_options?.[key] ?? catalogue.defaults[key]])),
+  };
+}
+
 export function createProfile(base, state) {
   const profile = structuredClone(base || {
     id: "", name: "", color: state.profiles.length % 6 + 1, mode: "live", engine: "", voice: "",
@@ -37,6 +53,10 @@ export function createProfile(base, state) {
     profile.backend_model = profile.llm_model || state.backend_models[0] || "";
   }
   if (!state.prompts.some(({ id }) => id === profile.prompt)) profile.prompt = state.prompts[0]?.id || "";
+  const plugin = state.realtime_plugins?.find(item => item.id === profile.engine);
+  if (plugin?.running && plugin.catalogue && !profile.realtime_options) {
+    Object.assign(profile, realtimeDraft(plugin.catalogue));
+  }
   return profile;
 }
 

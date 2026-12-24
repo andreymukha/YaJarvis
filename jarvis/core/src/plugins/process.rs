@@ -246,6 +246,7 @@ pub struct Process {
     tx: mpsc::Sender<Call>,
     /// Есть у плагинов api 2: текущее соединение (меняется при перезапуске).
     rpc: Option<Link>,
+    configured: Arc<std::sync::Mutex<Option<watch::Receiver<bool>>>>,
     runtime: tokio::runtime::Handle,
     stop: watch::Sender<bool>,
     running: watch::Receiver<ProcessState>,
@@ -348,6 +349,7 @@ impl Process {
         Ok(Arc::new(Self {
             tx,
             rpc: None,
+            configured: Arc::default(),
             runtime: tokio::runtime::Handle::current(),
             stop,
             running,
@@ -375,6 +377,8 @@ impl Process {
         let (tx, _) = mpsc::channel::<Call>(1);
         let (stop, mut stopped) = watch::channel(false);
         let (alive, running) = watch::channel(ProcessState::Running);
+        let configured = Arc::new(std::sync::Mutex::new(None));
+        let barrier = configured.clone();
         let (m, supervised) = (manifest.clone(), link.clone());
         tokio::spawn(async move {
             let id = &m.id;
@@ -427,11 +431,23 @@ impl Process {
                     let settings = owner.inner.lock().unwrap().settings_of(id);
                     let info = (owner.hooks.info)();
                     drop(owner);
-                    match launch_rpc(&exe, &data, &m, host.clone(), info, settings).await {
+                    match launch_rpc(&exe, &data, &m, host.clone(), info, settings.clone()).await {
                         Ok((next_child, next_peer, _)) => {
                             child = next_child;
                             peer = next_peer;
+                            let Some(owner) = host.upgrade() else {
+                                let _ = child.kill().await;
+                                break 'supervise;
+                            };
+                            // A failed configure belongs to the old process only.
+                            // If settings changed during init, queue the last snapshot.
+                            let mut registry = owner.inner.lock().unwrap();
+                            let current = registry.settings_of(id);
+                            *barrier.lock().unwrap() = None;
                             *supervised.lock().unwrap() = Some(peer.clone());
+                            if current != settings {
+                                Self::configure_peer(&barrier, &tokio::runtime::Handle::current(), peer.clone(), current, Duration::from_secs(5));
+                            }
                             alive.send_replace(ProcessState::Running);
                             break;
                         }
@@ -445,6 +461,7 @@ impl Process {
         Ok(Arc::new(Self {
             tx,
             rpc: Some(link),
+            configured,
             runtime: tokio::runtime::Handle::current(),
             stop,
             running,
@@ -510,6 +527,17 @@ impl Process {
     ) -> Result<Value, String> {
         if self.rpc.is_some() {
             let peer = self.peer().ok_or("Rust-плагин перезапускается")?;
+            // The API 2 peer dispatches calls concurrently. Do not start a
+            // conversation on a previous credential after a settings save.
+            if method == "realtime.open" {
+                let pending = self.configured.lock().unwrap().clone();
+                if let Some(mut ready) = pending {
+                    let wait = ready.wait_for(|done| *done);
+                    if !matches!(tokio::time::timeout(Duration::from_secs(5), wait).await, Ok(Ok(_))) {
+                        return Err("Плагин не подтвердил новые настройки. Запрос отменён".into());
+                    }
+                }
+            }
             return peer.call(method, params, timeout).await;
         }
         let (reply, result) = oneshot::channel();
@@ -557,7 +585,33 @@ impl Process {
         self.notify("event", payload, Duration::from_secs(2));
     }
     pub fn configure(&self, values: Map<String, Value>) {
-        self.notify("configure", values.into(), Duration::from_secs(5));
+        let limit = Duration::from_secs(5);
+        if self.rpc.is_none() {
+            return self.notify("configure", values.into(), limit);
+        }
+        let Some(peer) = self.peer() else { return };
+        Self::configure_peer(&self.configured, &self.runtime, peer, values, limit);
+    }
+
+    fn configure_peer(
+        configured: &std::sync::Mutex<Option<watch::Receiver<bool>>>,
+        runtime: &tokio::runtime::Handle,
+        peer: Peer,
+        values: Map<String, Value>,
+        limit: Duration,
+    ) {
+        let (ack, done) = watch::channel(false);
+        let previous = configured.lock().unwrap().replace(done);
+        // Keep the existing asynchronous configure task. Serialize successive
+        // saves, with no barrier in feed, close or event delivery.
+        runtime.spawn(async move {
+            if let Some(mut prev) = previous {
+                let _ = prev.wait_for(|done| *done).await;
+            }
+            if peer.call("configure", values.into(), limit).await.is_ok() {
+                let _ = ack.send(true);
+            }
+        });
     }
     pub async fn stop(&self) {
         self.stop.send_replace(true);
@@ -702,6 +756,7 @@ fn id_of(s: &str) -> String {
 fn main() -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut out = io::stdout().lock();
+    let mut current = false;
     loop {
         let Ok(req) = read(&mut input) else { return Ok(()) };
         let id = id_of(&req);
@@ -710,6 +765,11 @@ fn main() -> io::Result<()> {
         } else if req.contains("\"method\":\"shutdown\"") {
             write(&mut out, &format!(r#"{{"id":{id},"result":null}}"#))?;
             return Ok(());
+        } else if req.contains("\"method\":\"configure\"") {
+            current = req.contains("\"region\":\"new\"");
+            write(&mut out, &format!(r#"{{"id":{id},"result":null}}"#))?;
+        } else if req.contains("\"method\":\"realtime.open\"") {
+            write(&mut out, &format!(r#"{{"id":{id},"result":{current}}}"#))?;
         } else if req.contains("\"method\":\"tool\"") {
             write(&mut out, r#"{"id":900,"method":"music.spectrum","params":null}"#)?;
             let spectrum = read(&mut input)?;
@@ -753,6 +813,40 @@ fn main() -> io::Result<()> {
         assert_eq!(process.request("ping", Value::Null, Duration::from_secs(5)).await.unwrap(), true);
         process.stop().await;
         assert!(!process.running());
+
+        // Reuse the peer for the first start of a deferred network provider.
+        settings_during_start(&dir, manifest).await;
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    async fn settings_during_start(dir: &Path, mut manifest: Manifest) {
+        use super::super::{Hooks, Host, Plugin, Runtime, Setting};
+
+        // The info hook runs after the settings snapshot, before the child is published.
+        let owner = Arc::new(std::sync::OnceLock::<std::sync::Weak<Host>>::new());
+        let target = owner.clone();
+        let host = Host::new(dir.into(), Hooks {
+            info: Box::new(move || {
+                let host = target.get().unwrap().upgrade().unwrap();
+                host.set_settings("fixture2", json!({"region":"new"}).as_object().unwrap()).unwrap();
+                Value::Null
+            }),
+            ..Hooks::default()
+        });
+        owner.set(Arc::downgrade(&host)).unwrap();
+        manifest.kind = "rust".into();
+        manifest.permissions = vec!["network".into()];
+        manifest.settings.push(Setting { key: "region".into(), kind: "text".into(), ..Default::default() });
+        let id = manifest.id.clone();
+        host.inner.lock().unwrap().plugins.insert(id.clone(), Plugin {
+            manifest, dir: dir.into(), rt: None, err: String::new(),
+        });
+        host.set_settings(&id, json!({"region":"old"}).as_object().unwrap()).unwrap();
+        host.start(&id).await;
+        let runtime = host.inner.lock().unwrap().plugins[&id].rt.clone().unwrap();
+        let Runtime::Process(process) = runtime else { panic!("expected RPC peer") };
+        assert_eq!(process.request("realtime.open", Value::Null, Duration::from_secs(5)).await.unwrap(), true);
+        process.stop().await;
+        assert!(!process.running());
     }
 }
