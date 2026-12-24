@@ -1961,6 +1961,7 @@ impl Engine {
                         }
                     }
                     if let Some(live) = live {
+                        live.input_state(heard, mic_muted, closing || (playback_active && !barge_enabled));
                         if mic_muted {
                             let _ = double_talk.reset();
                             feed_silence(&*live, raw.len());
@@ -4286,6 +4287,7 @@ impl Engine {
                         // Failed writes and intentionally skipped silence are not speech.
                         let is_loud = is_loud && wrote;
                         if wrote {
+                            x.playback("pending");
                             output_error = false;
                             let now = Instant::now();
                             let mut st = self.st.lock().unwrap();
@@ -4311,6 +4313,7 @@ impl Engine {
                         if is_loud && !speaking {
                             speaking = true;
                             self.leds.set(Mode::Speaking);
+                            x.playback("active_est");
                             events.speaking_start();
                         } else if !is_loud && speaking {
                             let drained = playback_drained(self.st.lock().unwrap().playback_ends_at, Instant::now());
@@ -4322,6 +4325,7 @@ impl Engine {
                                 }
                                 speaking = false;
                                 x.dialog().touch();
+                                x.playback("drained_est");
                                 events.speaking_end(false);
                                 if !x.dialog().followups_blocked() {
                                     self.leds.set(Mode::Listening);
@@ -4341,6 +4345,7 @@ impl Engine {
                     );
                 }
                 while out.try_recv().is_ok(){}
+                x.playback("cut");
                 self.player.interrupt_now();
                 let mut st = self.st.lock().unwrap();
                 st.echo.stopped_with_tail(Instant::now(), INTERRUPT_ECHO_TAIL);
@@ -4397,6 +4402,7 @@ impl Engine {
                 continue;
             }
             tick = Instant::now();
+            if x.wants_playback() && self.player.lag().is_zero() { x.playback("empty"); }
             if speaking
                 && self.st.lock().unwrap().playback_ends_at.is_some_and(|end| Instant::now() >= end + PLAYBACK_TAIL_GRACE)
             {
@@ -4406,6 +4412,7 @@ impl Engine {
                 drop(st);
                 speaking = false;
                 x.dialog().touch();
+                x.playback("drained_est");
                 events.speaking_end(false);
                 if !x.dialog().followups_blocked() {
                     self.leds.set(Mode::Listening);

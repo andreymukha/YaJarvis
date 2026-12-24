@@ -49,7 +49,10 @@ pub struct Open {
     pub speaker: Option<crate::bio::Speaker>,
 }
 
+mod feedback;
+
 pub struct PluginVoice {
+    feedback: Option<feedback::Feedback>,
     id: String,
     plugin: String,
     dialog: Dialog,
@@ -78,8 +81,15 @@ impl PluginVoice {
     pub fn open(rt: &tokio::runtime::Handle, o: Open) -> Arc<PluginVoice> {
         let (tx, rx) = sync_channel(400);
         let (stx, srx) = sync_channel(1);
-        let name = o.host.inner.lock().unwrap().plugins.get(&o.plugin).map_or_else(|| o.plugin.clone(), |p| p.manifest.name.clone());
+        let (name, feedback) = {
+            let g = o.host.inner.lock().unwrap();
+            let m = g.plugins.get(&o.plugin).map(|p| &p.manifest);
+            let name = m.map_or(&o.plugin, |m| &m.name).clone();
+            let enabled = m.is_some_and(|m| m.permissions.iter().any(|s| s == "realtime.feedback.v1"));
+            (name, enabled.then(feedback::Feedback::default))
+        };
         let s = Arc::new(PluginVoice {
+            feedback,
             id: new_id(),
             plugin: o.plugin.clone(),
             dialog: Dialog::new(o.journal.clone(), &name, if o.model.is_empty() { &name } else { &o.model }),
@@ -127,19 +137,19 @@ impl PluginVoice {
         let (context, tools) = self.tools.prepare_except(Some(&self.plugin)).await;
         let mut instructions = if context.is_empty() { o.instructions } else { format!("{}\n{context}", o.instructions) };
         instructions.push_str(&crate::bio::speaker_note(o.speaker).await);
-        let open = n.request(
-            "realtime.open",
-            json!({
-                "id": self.id,
-                "instructions": instructions,
-                "voice": o.voice,
-                "model": o.model,
-                "language": o.language,
-                "input_rate": 16000,
-                "tools": tools,
-            }),
-            OPEN_TIMEOUT,
-        );
+        let mut params = json!({
+            "id": self.id,
+            "instructions": instructions,
+            "voice": o.voice,
+            "model": o.model,
+            "language": o.language,
+            "input_rate": 16000,
+            "tools": tools,
+        });
+        if self.feedback.is_some() {
+            params["extensions"] = json!(["input.v1", "output.v1"]);
+        }
+        let open = n.request("realtime.open", params, OPEN_TIMEOUT);
         let res = tokio::select! {
             r = open => r,
             _ = self.wake.notified() => Err("разговор отменён".into()),
@@ -172,7 +182,9 @@ impl PluginVoice {
             }
             self.dialog.sent_audio(&pcm);
             let bytes: Vec<u8> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
-            if let Err(e) = n.request("realtime.feed", json!({"id": self.id, "pcm": B64.encode(bytes)}), Duration::from_secs(3)).await {
+            let mut feed = json!({"id": self.id, "pcm": B64.encode(bytes)});
+            if let Some(f) = &self.feedback { f.attach(&mut feed); }
+            if let Err(e) = n.request("realtime.feed", feed, Duration::from_secs(3)).await {
                 log::info!("{}: realtime.feed: {e}", self.plugin);
                 self.fail(crate::voice_error::Stage::Stream, &e);
                 break;
@@ -180,7 +192,12 @@ impl PluginVoice {
         }
         self.out_tx.lock().unwrap().take();
         SESSIONS.lock().unwrap().remove(&self.id);
-        let _ = n.request("realtime.close", json!({"id": self.id}), Duration::from_secs(1)).await;
+        let mut closing = json!({"id": self.id});
+        if let Some(f) = &self.feedback {
+            f.output("stopped");
+            f.attach(&mut closing);
+        }
+        let _ = n.request("realtime.close", closing, Duration::from_secs(1)).await;
         let lost = self.output_overflow.load(Ordering::Relaxed);
         if lost > 0 {
             log::warn!("{}: очередь голоса переполнилась, пропущено кадров — {lost}", self.plugin);
@@ -203,10 +220,14 @@ impl PluginVoice {
             return;
         }
         let pcm = data.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
-        if let Some(tx) = self.out_tx.lock().unwrap().as_ref()
-            && let Err(std::sync::mpsc::TrySendError::Full(_)) = tx.try_send(pcm)
-        {
-            self.output_overflow.fetch_add(1, Ordering::Relaxed);
+        if let Some(tx) = self.out_tx.lock().unwrap().as_ref() {
+            match tx.try_send(pcm) {
+                Ok(()) => self.playback("queued"),
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    self.output_overflow.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(_) => {}
+            }
         }
     }
 }
@@ -297,6 +318,16 @@ pub async fn on_tool(plugin: &str, p: Value) -> Result<Value, String> {
 }
 
 impl Session for PluginVoice {
+    fn input_state(&self, active: bool, muted: bool, gated: bool) {
+        if let Some(f) = &self.feedback { f.input(active, muted, gated); }
+    }
+    fn playback(&self, event: &'static str) {
+        if let Some(f) = &self.feedback { f.output(event); }
+    }
+    fn wants_playback(&self) -> bool { self.feedback.is_some() }
+    fn speech_onset(&self) {
+        if let Some(f) = &self.feedback { f.edge("double_talk"); }
+    }
     fn interrupted(&self) -> bool {
         self.interrupted.swap(false, Ordering::AcqRel)
     }

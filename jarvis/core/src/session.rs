@@ -42,6 +42,10 @@ pub trait Session: Send + Sync {
     }
     /// Локально подтверждено начало новой фразы во время ответа.
     fn speech_onset(&self) {}
+    // Observations only. Never drive mute or cancellation from these lossy samples.
+    fn input_state(&self, _active: bool, _muted: bool, _gated: bool) {}
+    fn playback(&self, _event: &'static str) {}
+    fn wants_playback(&self) -> bool { false }
     /// Последний типизированный сбой голосовой сессии (если разговор прервался из-за ошибки).
     fn last_failure(&self) -> Option<crate::voice_error::VoiceFailure> {
         None
