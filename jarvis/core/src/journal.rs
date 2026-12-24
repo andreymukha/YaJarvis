@@ -82,6 +82,19 @@ impl Journal {
         }
     }
 
+    // Amend a retained row and its short-term history copy together.
+    // Never call external memory hooks twice for a late correction.
+    pub(crate) fn amend(&self, id: i64, patch: impl FnOnce(&mut Turn)) {
+        let mut st = self.st.lock().unwrap();
+        let St { items, history, .. } = &mut *st;
+        let Some(item) = items.iter_mut().find(|t| t.id == id) else { return };
+        patch(item);
+        if let Some(copy) = history.iter_mut().find(|t| t.id == id) {
+            copy.text.clone_from(&item.text);
+            copy.answer.clone_from(&item.answer);
+        }
+    }
+
     pub fn get(&self, id: i64) -> Option<Turn> {
         self.st.lock().unwrap().items.iter().find(|t| t.id == id).cloned()
     }

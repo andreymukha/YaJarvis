@@ -32,6 +32,12 @@ pub trait Session: Send + Sync {
     fn out_boost(&self) -> f64 {
         1.0
     }
+    /// True only for response-labelled PCM. A quiet first block can contain speech.
+    fn addressed_audio(&self) -> bool { false }
+    /// Consume a cancelled prefix before writing any newer frame to the player.
+    fn cut_output(&self, _out: &Receiver<Vec<i16>>, _frame: &mut Result<Vec<i16>, std::sync::mpsc::RecvTimeoutError>) -> bool {
+        false
+    }
     /// Модель сама услышала, что её перебили (сбрасывается при чтении).
     fn interrupted(&self) -> bool {
         false
@@ -42,6 +48,7 @@ pub trait Session: Send + Sync {
     }
     /// Локально подтверждено начало новой фразы во время ответа.
     fn speech_onset(&self) {}
+    fn wake_interrupt(&self) { self.dialog().mute(); }
     // Observations only. Never drive mute or cancellation from these lossy samples.
     fn input_state(&self, _active: bool, _muted: bool, _gated: bool) {}
     fn playback(&self, _event: &'static str) {}
@@ -58,6 +65,10 @@ const REPLY_WAIT_S: f64 = 8.0;
 
 #[derive(Default)]
 struct DState {
+    addressed: std::collections::VecDeque<addressed::Row>,
+    // Only the wake-word path arms this. Zero means waiting for a fresh onset.
+    wake_turn: Option<u64>,
+    last_onset: u64,
     last_activity: Option<Instant>,
     last_input: Option<Instant>,
     last_speech: Option<Instant>,
@@ -292,6 +303,9 @@ impl Dialog {
 
     fn finish_turn_locked(&self, st: &mut DState) {
         if st.turn != 0 {
+            if let Some(row) = st.addressed.back_mut().filter(|row| row.journal == st.turn) {
+                row.seal(&st.turn_bot);
+            }
             self.journal.update(st.turn, |t| t.live = false);
             self.journal.remember(st.turn);
         }
@@ -317,6 +331,11 @@ impl Dialog {
     }
 
     fn finish_user_fragment(&self, st: &mut DState, now: Instant) {
+        self.record_user(st);
+        Self::resume_after_input(st, now);
+    }
+
+    fn record_user(&self, st: &DState) {
         let text = st.turn_user.trim().to_string();
         let clip = self.heard_pos().map(|(tape, to)| crate::heard::Clip { tape, from: st.heard_from.min(to), to });
         self.journal.update(st.turn, |t| {
@@ -326,7 +345,11 @@ impl Dialog {
                 t.heard_clip = Some(clip);
             }
         });
-        if st.muted && !st.dictation && st.muted_at.is_some_and(|m| now - m > Duration::from_millis(600)) {
+    }
+
+    fn resume_after_input(st: &mut DState, now: Instant) {
+        if st.muted && !st.dictation && st.muted_at.is_some_and(|m| now.saturating_duration_since(m) > Duration::from_millis(600)) {
+            st.wake_turn = None;
             st.muted = false; // человек договорил новую просьбу — следующий ответ уже слушаем
         }
     }
@@ -530,6 +553,7 @@ impl Dialog {
     /// Не играть ответ модели (с этого момента и до новой реплики человека).
     pub fn mute(&self) {
         let mut st = self.st.lock().unwrap();
+        st.wake_turn = None;
         st.muted = true;
         st.muted_at = Some(Instant::now());
     }
@@ -542,7 +566,11 @@ impl Dialog {
     pub fn muted(&self) -> bool {
         self.st.lock().unwrap().muted
     }
-    pub fn unmute(&self){self.st.lock().unwrap().muted=false;}
+    pub fn unmute(&self) {
+        let mut st = self.st.lock().unwrap();
+        st.muted = false;
+        st.wake_turn = None;
+    }
 
     /// Пометить текущую реплику в журнале (быстрая команда, стоп).
     pub fn annotate(&self, route: &str, answer: &str) {
@@ -978,3 +1006,5 @@ mod tests {
         assert!(d.tool_called_on_turn(turn3));
     }
 }
+
+mod addressed;

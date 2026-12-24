@@ -50,6 +50,7 @@ pub struct Open {
 }
 
 mod feedback;
+mod scope;
 
 pub struct PluginVoice {
     feedback: Option<feedback::Feedback>,
@@ -59,7 +60,7 @@ pub struct PluginVoice {
     rt: tokio::runtime::Handle,
     tools: Arc<Tools>,
     pending: Mutex<Vec<i16>>,
-    out_tx: Mutex<Option<SyncSender<Vec<i16>>>>,
+    output: Mutex<scope::Output>,
     out_rx: Mutex<Option<Receiver<Vec<i16>>>>,
     rate: AtomicUsize,
     provider: Mutex<Option<Runtime>>,
@@ -96,7 +97,7 @@ impl PluginVoice {
             rt: rt.clone(),
             tools: o.tools.clone(),
             pending: Mutex::default(),
-            out_tx: Mutex::new(Some(tx)),
+            output: Mutex::new(scope::Output::new(tx)),
             out_rx: Mutex::new(Some(rx)),
             rate: AtomicUsize::new(DEFAULT_RATE),
             provider: Mutex::default(),
@@ -147,7 +148,7 @@ impl PluginVoice {
             "tools": tools,
         });
         if self.feedback.is_some() {
-            params["extensions"] = json!(["input.v1", "output.v1"]);
+            params["extensions"] = json!(["input.v1", "output.v1", "cut.v2", "turn.v1"]);
         }
         let open = n.request("realtime.open", params, OPEN_TIMEOUT);
         let res = tokio::select! {
@@ -190,7 +191,7 @@ impl PluginVoice {
                 break;
             }
         }
-        self.out_tx.lock().unwrap().take();
+        self.output.lock().unwrap().tx.take();
         SESSIONS.lock().unwrap().remove(&self.id);
         let mut closing = json!({"id": self.id});
         if let Some(f) = &self.feedback {
@@ -206,12 +207,12 @@ impl PluginVoice {
     }
 
     fn finish(&self) {
-        self.out_tx.lock().unwrap().take();
+        self.output.lock().unwrap().tx.take();
         *self.done.0.lock().unwrap() = true;
         self.done.1.notify_all();
     }
 
-    fn audio(&self, b64: &str) {
+    fn audio(&self, b64: &str, generation: Option<u64>) {
         if b64.len() > MAX_AUDIO_B64 {
             return log::info!("{}: слишком большой кусок голоса", self.plugin);
         }
@@ -219,15 +220,22 @@ impl PluginVoice {
         if data.len() % 2 != 0 || data.is_empty() {
             return;
         }
+        if generation.is_some() && data.len() > 4 * self.rate() { return; }
         let pcm = data.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
-        if let Some(tx) = self.out_tx.lock().unwrap().as_ref() {
-            match tx.try_send(pcm) {
-                Ok(()) => self.playback("queued"),
-                Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                    self.output_overflow.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(_) => {}
+        let mut output = self.output.lock().unwrap();
+        if !output.admit(generation) { return; }
+        let Some(tx) = &output.tx else { return };
+        match tx.try_send(pcm) {
+            Ok(()) => {
+                if generation.is_some() { output.queued += 1; }
+                drop(output);
+                if !self.first_audio.swap(true, Ordering::AcqRel) { self.dialog.heard_voice(); }
+                self.playback("queued");
             }
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                self.output_overflow.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(_) => {}
         }
     }
 }
@@ -247,7 +255,7 @@ pub fn on_event(plugin: &str, p: Value) {
     match kind {
         "speech_started" => {
             s.dialog.confirmed_speech(Instant::now());
-            if s.first_audio.load(Ordering::Acquire) {
+            if s.first_audio.load(Ordering::Acquire) && !s.output.lock().unwrap().labelled() {
                 s.interrupted.store(true, Ordering::Release);
             }
         }
@@ -259,11 +267,23 @@ pub fn on_event(plugin: &str, p: Value) {
             }
         }
         "bot" => s.dialog.on_bot(text),
-        "audio" => {
-            if !s.first_audio.swap(true, Ordering::AcqRel) {
-                s.dialog.heard_voice();
+        "audio" => s.audio(text, None),
+        "audio_part" if s.feedback.is_some() => {
+            if let (Some(seq @ 1..), Some(data)) = (p["value"]["seq"].as_u64(), p["value"]["pcm"].as_str()) {
+                s.audio(data, Some(seq));
             }
-            s.audio(text);
+        }
+        "turn_begin" | "user_part" | "bot_part" if s.feedback.is_some() => {
+            s.dialog.addressed(kind, &p["value"]);
+        }
+        "utterance" if s.feedback.is_some() => {
+            if s.dialog.addressed_onset(p["value"]["turn"].as_u64())
+                && let Some(seq) = p["value"]["seq"].as_u64() {
+                s.output.lock().unwrap().cancel(seq);
+            }
+        }
+        "cancel_output" if s.feedback.is_some() => {
+            if let Some(seq) = p["value"].as_u64() { s.output.lock().unwrap().cancel(seq); }
         }
         "heard" => s.dialog.heard_voice(),
         "model" => s.dialog.set_model(text),
@@ -328,8 +348,22 @@ impl Session for PluginVoice {
     fn speech_onset(&self) {
         if let Some(f) = &self.feedback { f.edge("double_talk"); }
     }
+    fn wake_interrupt(&self) {
+        let mut output = self.output.lock().unwrap();
+        if output.cancel_current() {
+            self.dialog.mute_for_wake();
+        } else {
+            self.dialog.mute();
+        }
+    }
+    fn addressed_audio(&self) -> bool {
+        self.feedback.is_some() && self.output.lock().unwrap().addressed()
+    }
+    fn cut_output(&self, out: &Receiver<Vec<i16>>, frame: &mut Result<Vec<i16>, std::sync::mpsc::RecvTimeoutError>) -> bool {
+        self.feedback.is_some() && self.output.lock().unwrap().consume(out, frame)
+    }
     fn interrupted(&self) -> bool {
-        self.interrupted.swap(false, Ordering::AcqRel)
+        self.interrupted.swap(false, Ordering::AcqRel) && !self.output.lock().unwrap().labelled()
     }
     fn feed(&self, pcm: &[i16]) {
         queue_mic(&mut self.pending.lock().unwrap(), pcm);

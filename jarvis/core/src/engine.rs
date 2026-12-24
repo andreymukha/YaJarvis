@@ -643,6 +643,14 @@ pub fn loud(pcm: &[i16]) -> bool {
 
 const PLAYBACK_TAIL_GRACE: Duration = Duration::from_millis(250);
 
+pub(crate) fn resume_output(player: &Player, session: &dyn Session, loud: bool) -> Result<(), &'static str> {
+    if !player.playing() && (loud || session.addressed_audio()) {
+        player.start(session.rate()).map_err(|_| "не удалось открыть плеер")?;
+        player.set_boost(session.out_boost());
+    }
+    Ok(())
+}
+
 fn feed_voice(session: &dyn Session, pcm: &[i16], boost_db: i64) {
     if pcm.is_empty() {
         return;
@@ -4210,13 +4218,38 @@ impl Engine {
         let mut tick = Instant::now();
         let mut output_error = false;
         loop {
-            let received = out.recv_timeout(Duration::from_millis(20));
+            let mut received = out.recv_timeout(Duration::from_millis(20));
             let waiting_for_audio = matches!(&received, Err(RecvTimeoutError::Timeout));
             if x.dialog().take_stop_all() {
                 self.stop_voice("голосовая команда «стоп»");
                 self.player.wait_released(Duration::from_millis(1500));
                 events.ended("stop");
                 return None;
+            }
+            let interrupt = |speaking: &mut bool, events: &mut DialogEvents| {
+                if *speaking {
+                    let muted = self.st.lock().unwrap().echo.muted(Instant::now());
+                    log::info!(
+                        "разговор: перебивание, сброс очереди ответа (защита от эха {})",
+                        if muted { "активна" } else { "неактивна" }
+                    );
+                }
+                x.playback("cut");
+                self.player.interrupt_now();
+                let mut st = self.st.lock().unwrap();
+                st.echo.stopped_with_tail(Instant::now(), INTERRUPT_ECHO_TAIL);
+                st.playback_started_at = None;
+                st.playback_ends_at = None;
+                drop(st);
+                if *speaking {
+                    *speaking = false;
+                    events.speaking_end(true);
+                }
+                self.leds.set(Mode::Listening);
+                events.listening("interrupt", None);
+            };
+            if x.cut_output(&out, &mut received) && (speaking || self.player.playing() || !self.player.lag().is_zero()) {
+                interrupt(&mut speaking, &mut events);
             }
             match received {
                 Err(RecvTimeoutError::Disconnected) => {
@@ -4269,12 +4302,14 @@ impl Engine {
                 Ok(pcm) => {
                     if !x.dialog().muted() {
                         let is_loud = loud(&pcm);
-                        if !self.player.playing() && is_loud {
-                            let _ = self.start_voice(&*x); // после перебивания плеер был остановлен
-                        }
+                        // A cut closes Player. Reopen for the first labelled block,
+                        // even below loud(), without changing speech or echo thresholds.
+                        let start = resume_output(&self.player, &*x, is_loud);
                         // Only the subscription RTC clock emits silence while idle.
                         // Other providers can deliver a whole sentence in a burst.
-                        let written = if p.engine == "chatgpt" && !p.is_classic() {
+                        let written = if let Err(e) = start {
+                            Err(e)
+                        } else if p.engine == "chatgpt" && !p.is_classic() {
                             self.player.write_rtc(&pcm, is_loud && !speaking)
                         } else {
                             self.player.write(&pcm).map(|()| true)
@@ -4337,27 +4372,8 @@ impl Engine {
                 }
             }
             if x.interrupted() {
-                if speaking {
-                    let muted = self.st.lock().unwrap().echo.muted(Instant::now());
-                    log::info!(
-                        "разговор: перебивание, сброс очереди ответа (защита от эха {})",
-                        if muted { "активна" } else { "неактивна" }
-                    );
-                }
-                while out.try_recv().is_ok(){}
-                x.playback("cut");
-                self.player.interrupt_now();
-                let mut st = self.st.lock().unwrap();
-                st.echo.stopped_with_tail(Instant::now(), INTERRUPT_ECHO_TAIL);
-                st.playback_started_at = None;
-                st.playback_ends_at = None;
-                drop(st);
-                if speaking {
-                    speaking = false;
-                    events.speaking_end(true);
-                }
-                self.leds.set(Mode::Listening);
-                events.listening("interrupt", None);
+                while out.try_recv().is_ok() {}
+                interrupt(&mut speaking, &mut events);
             }
             if x.dialog().close_requested() || stop_session_flag.load(Ordering::SeqCst) {
                 let is_stop = x.dialog().stop_requested() || stop_session_flag.load(Ordering::SeqCst);
@@ -5805,7 +5821,7 @@ impl Engine {
     /// «Джарвис» посреди ответа: замолчать сразу, слушать новую фразу.
     fn interrupt(&self, sess: &Arc<dyn Session>, prob: f32) {
         log::info!("Джарвис: перебили словом (уверенность {prob:.2}) — замолкаю");
-        sess.dialog().mute();
+        sess.wake_interrupt();
         self.player.stop(true);
         let mut st = self.st.lock().unwrap();
         st.echo.stopped(Instant::now());
