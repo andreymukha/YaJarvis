@@ -148,7 +148,7 @@ impl PluginVoice {
             "tools": tools,
         });
         if self.feedback.is_some() {
-            params["extensions"] = json!(["input.v1", "output.v1", "cut.v2", "turn.v1"]);
+            params["extensions"] = json!(["input.v1", "output.v1", "cut.v2", "turn.v1", "fragments.v1"]);
         }
         let open = n.request("realtime.open", params, OPEN_TIMEOUT);
         let res = tokio::select! {
@@ -156,6 +156,9 @@ impl PluginVoice {
             _ = self.wake.notified() => Err("разговор отменён".into()),
         };
         let res = res.map(|reply| {
+            if self.feedback.is_some() && reply["transcript"] == "fragments" {
+                self.dialog.mark_fragments();
+            }
             if let Some(rate) = reply["rate"].as_u64().filter(|r| (8000..=48000).contains(r)) {
                 self.rate.store(rate as usize, Ordering::Relaxed);
             }

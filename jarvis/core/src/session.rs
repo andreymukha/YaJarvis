@@ -65,6 +65,7 @@ const REPLY_WAIT_S: f64 = 8.0;
 
 #[derive(Default)]
 struct DState {
+    fragments: bool,
     addressed: std::collections::VecDeque<addressed::Row>,
     // Only the wake-word path arms this. Zero means waiting for a fresh onset.
     wake_turn: Option<u64>,
@@ -247,10 +248,19 @@ impl Dialog {
         self.journal.update(st.turn, |t| t.model = model.into());
     }
 
+    pub(crate) fn mark_fragments(&self) {
+        let mut st = self.st.lock().unwrap();
+        st.fragments = true;
+        self.journal.update(st.turn, |t| t.fragments = true);
+    }
+
     fn next_turn(&self, st: &mut DState) {
         self.finish_turn_locked(st);
         st.turn = self.journal.new_turn(&self.route, &st.model);
-        self.journal.update(st.turn, |t| t.live = true);
+        self.journal.update(st.turn, |t| {
+            t.live = true;
+            t.fragments = st.fragments;
+        });
         st.dictation = false;
         st.turn_user.clear();
         st.turn_bot.clear();
@@ -1008,3 +1018,19 @@ mod tests {
 }
 
 mod addressed;
+
+#[test]
+fn fragments_are_local_to_the_reporting_session() {
+    let j=Arc::new(Journal::default());
+    let d=Dialog::new(j.clone(),"example","test");
+    d.mark_fragments();
+    d.on_user("one");
+    d.on_bot("two");
+    d.finish_turn("");
+    let other=Dialog::new(j.clone(),"example","test");
+    other.on_user("three");
+    other.finish_turn("");
+    let rows=j.history();
+    assert!(rows[0].fragments);
+    assert!(!rows[1].fragments);
+}

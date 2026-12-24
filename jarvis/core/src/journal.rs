@@ -22,6 +22,9 @@ pub struct Turn {
     pub audio_s: f64,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub live: bool,
+    /// Transcript fragments without a provider-guaranteed turn boundary.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fragments: bool,
     pub route: String,
     pub model: String,
     #[serde(skip_serializing_if = "String::is_empty")]

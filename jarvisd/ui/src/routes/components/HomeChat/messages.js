@@ -32,7 +32,7 @@ export function chatMessages(journal, phase, who = () => "") {
     const date = new Date(turn.ts * 1000);
     if (!Number.isFinite(date.getTime())) continue;
     const day = localDay(date);
-    const time = timeFormat.format(date);
+    const time = (turn.fragments ? "Фрагменты без точных границ реплик · " : "") + timeFormat.format(date);
     let id = turn.id;
     if (id == null) {
       const occurrence = timestamps.get(turn.ts) || 0;
@@ -54,7 +54,7 @@ export function chatMessages(journal, phase, who = () => "") {
     if (service) {
       rows.push({ key: "service:" + id, kind: "service", text: serviceText(turn, service) });
     } else if (turn.answer) {
-      const delay = typeof turn.audio_s === "number" && turn.audio_s > 0 ? `ответ через ${turn.audio_s.toFixed(1)} с · ` : "";
+      const delay = !turn.fragments && typeof turn.audio_s === "number" && turn.audio_s > 0 ? `ответ через ${turn.audio_s.toFixed(1)} с · ` : "";
       const name = who(turn);
       rows.push({ key: "him:" + id, kind: "answer", answer: turn.answer, time: (name ? name + " · " : "") + delay + time });
     } else if (turn.live && !answered && turn.text) {
