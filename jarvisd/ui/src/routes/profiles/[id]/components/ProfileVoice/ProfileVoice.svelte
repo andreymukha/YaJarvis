@@ -292,7 +292,7 @@
       previewTimer = setInterval(poll, 450);
       const response = await api("POST", "/api/preview", { voice: id, engine, ...previewModels(engine), ...override }, { signal: request.signal });
       if (previewRequest === request && !response.interrupted) {
-        notice.finish(response.cached ? "Образец из кеша прозвучал на колонке" : "Голос записан в кеш и прозвучал на колонке");
+        notice.finish(response.cached ? "Образец из кеша прозвучал на колонке" : override.sample === "free" ? "Демо прозвучало на колонке" : "Голос записан в кеш и прозвучал на колонке");
       }
     } catch (error) {
       if (!request.signal.aborted && previewRequest === request) notice.finish(error.message, true);
@@ -490,11 +490,11 @@
     {#each items.filter(item => item.id === selected) as item (item.id)}
       <div class="row">
         {#if more}<span class={styles.currentVoice}>{item.name}</span>{/if}
-        {#if !provider}
+        {#if !provider || model?.sample}
         <button class="ib {styles.action}" type="button" data-play={item.id}
           title={previewVoice === item.id ? (previewPhase === "playing" ? "Говорит на колонке" : "Готовлю образец на колонке…") : "Послушать на колонке"}
           aria-label={previewVoice === item.id ? (previewPhase === "playing" ? "Воспроизводится голос " : "Готовится голос ") + item.name : "Послушать голос " + item.name} aria-busy={previewVoice === item.id}
-          disabled={previewVoice === item.id} onclick={() => preview(item.id, item.id, item.name)}>
+          disabled={provider ? previewVoice !== null : previewVoice === item.id} onclick={() => preview(item.id, item.id, item.name, provider ? { sample: "free" } : {})}>
           {#if previewVoice === item.id && previewPhase === "playing"}
             <span class={styles.equalizer} aria-hidden="true"><i></i><i></i><i></i></span>
           {:else if previewVoice === item.id}
@@ -531,7 +531,9 @@
   <div class="sec-h">
     <h2>Голос</h2>
     {#if provider}
-      <p>Голос сохраняется у этого ассистента.</p>
+      {#if provider.running && model?.sample}
+        <p>▶ Бесплатно воспроизводит сохранённую пробу или доступное демо. Создание новой пробы оплачивается отдельно.</p>
+      {/if}
     {:else if engine === "chatgpt"}
       <p>Первую пробу колонка запрашивает у GPT-Live в рамках лимитов подписки. Повторно она воспроизводит сохранённый образец.</p>
     {:else if gemini}
@@ -563,6 +565,12 @@
             {/if}
             {#if matching.length}
               {@render options(matching)}
+              {#if model.sample && matching.some(item => item.id === selected)}
+                <button class="btn" type="button" disabled={previewVoice !== null || provider.catalogue.missing.includes(model.id)}
+                  onclick={() => preview(selected, selected, selected, { sample: "generate" })}>
+                  Создать пробу платно · повтор из кеша бесплатно
+                </button>
+              {/if}
             {:else}
               <p class="note">Голос не найден.</p>
             {/if}

@@ -529,7 +529,7 @@ impl Process {
             let peer = self.peer().ok_or("Rust-плагин перезапускается")?;
             // The API 2 peer dispatches calls concurrently. Do not start a
             // conversation on a previous credential after a settings save.
-            if method == "realtime.open" {
+            if matches!(method, "realtime.open" | "realtime.preview") {
                 let pending = self.configured.lock().unwrap().clone();
                 if let Some(mut ready) = pending {
                     let wait = ready.wait_for(|done| *done);

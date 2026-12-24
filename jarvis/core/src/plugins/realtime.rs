@@ -30,6 +30,9 @@ pub struct Model {
     pub web_search: String,
     #[serde(default)]
     pub requires: Vec<String>,
+    /// Version of the fixed sample (phrase, language, speed and format).
+    #[serde(default)]
+    pub sample: String,
     /// Optional select with stable language codes, "auto" or "inherit".
     #[serde(default)]
     pub language: String,
@@ -135,6 +138,7 @@ impl Manifest {
                 || c.models[..i].iter().any(|x| x.id == m.id)
                 || m.fields.len() > 24
                 || m.requires.len() > 4
+                || (!m.sample.is_empty() && (!valid_id(&m.sample) || m.voices.is_empty()))
                 || (!m.language.is_empty() && !m.fields.contains(&m.language))
             {
                 return Err("Некорректная модель Realtime".into());
@@ -364,6 +368,37 @@ impl super::Host {
             .map(Some)
     }
 
+    pub(crate) fn profile_connection(
+        &self,
+        id: &str,
+        model: &str,
+        voice: &str,
+    ) -> Result<(), String> {
+        let g = self.inner.lock().unwrap();
+        let manifest = &g.plugins.get(id).ok_or("Провайдер не установлен")?.manifest;
+        let m = manifest.model_voice(model, voice)?;
+        if !manifest.connected(m, &g.state.get(id).ok_or("Нет подключения")?.settings)
+        {
+            return Err("Заполните обязательные поля подключения провайдера".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sample_version(
+        &self,
+        id: &str,
+        model: &str,
+        voice: &str,
+    ) -> Result<String, String> {
+        let g = self.inner.lock().unwrap();
+        let plugin = g.plugins.get(id).ok_or("Провайдер не установлен")?;
+        let m = plugin.manifest.model_voice(model, voice)?;
+        if m.sample.is_empty() || !plugin.rt.as_ref().is_some_and(super::Runtime::running) {
+            return Err("Прослушивание недоступно".into());
+        }
+        Ok(m.sample.clone())
+    }
+
     /// Legacy providers have always received "ru". Explicit profiles inherit
     /// the device language unless the selected model declares an override.
     pub(crate) fn profile_language(&self, p: &Profile, default: &str) -> String {
@@ -388,7 +423,7 @@ mod tests {
             "provides":["realtime"],
             "realtime":{"default_model":"solo","models":[
                 {"id":"solo","name":"Solo","fields":["mode","note"]},
-                {"id":"duo","name":"Duo","voices":"speaker"}]},
+                {"id":"duo","name":"Duo","voices":"speaker","sample":"en-v1"}]},
             "settings":[
                 {"type":"password","key":"token"},
                 {"type":"select","key":"speaker","options":["A","B"],"default":"B"},
@@ -426,6 +461,9 @@ mod tests {
         assert!(manifest.model_voice("solo", "A").is_err());
         assert!(manifest.model_voice("duo", "B").is_ok());
         assert!(manifest.model_voice("removed", "B").is_err());
+        let mut no_voice = manifest;
+        no_voice.realtime.as_mut().unwrap().models[0].sample = "v1".into();
+        assert!(no_voice.validate_realtime().is_err());
     }
 
     #[test]
