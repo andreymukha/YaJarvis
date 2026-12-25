@@ -102,6 +102,9 @@ impl Manifest {
 
     pub(super) fn validate_realtime(&self) -> Result<(), String> {
         let Some(c) = &self.realtime else {
+            if self.settings.iter().any(|s| !s.model_hints.is_empty()) {
+                return Err("Для model_hints нужен каталог Realtime".into());
+            }
             return Ok(());
         };
         if !self.provides("realtime")
@@ -111,6 +114,14 @@ impl Manifest {
             return Err("Проверьте каталог Realtime и основную модель".into());
         }
         for s in &self.settings {
+            for (id, hint) in &s.model_hints {
+                if hint.trim().is_empty()
+                    || hint.len() > 1024
+                    || !c.models.iter().any(|m| &m.id == id && m.fields.contains(&s.key))
+                {
+                    return Err(format!("Проверьте model_hints для поля «{}»", s.key));
+                }
+            }
             if !c.owns(&s.key)
                 && s.visible_if
                     .iter()
@@ -234,6 +245,7 @@ impl Manifest {
             }
             if !m.web_search.is_empty() {
                 let s = self.field(&m.web_search).ok()?;
+                fields.insert(&m.web_search, s);
                 search.insert(
                     m.id.clone(),
                     json!(
@@ -464,6 +476,22 @@ mod tests {
         let mut no_voice = manifest;
         no_voice.realtime.as_mut().unwrap().models[0].sample = "v1".into();
         assert!(no_voice.validate_realtime().is_err());
+    }
+
+    #[test]
+    fn hints_only_apply_to_models_using_the_field() {
+        let mut m = example();
+        m.settings[2].hint = "General".into();
+        m.settings[2].model_hints.insert("solo".into(), "Specific".into());
+        m.validate_realtime().unwrap();
+        let data = m.catalogue(&Map::new()).unwrap();
+        assert_eq!(data["fields"]["mode"]["model_hints"]["solo"], "Specific");
+        assert_eq!(data["fields"]["mode"]["hint"], "General");
+        for (id, hint) in [("duo", "Text"), ("unknown", "Text"), ("solo", "  ")] {
+            m.settings[2].model_hints.insert(id.into(), hint.into());
+            assert!(m.validate_realtime().is_err());
+            m.settings[2].model_hints.remove(id);
+        }
     }
 
     #[test]

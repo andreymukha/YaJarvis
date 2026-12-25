@@ -189,6 +189,7 @@
       {#each fields as field, i (field.key)}
         {#if field.section && field.section !== fields[i - 1]?.section}<h3>{field.section}</h3>{/if}
         {@const key = field.key}
+        {@const hint = field.model_hints?.[model.id] ?? field.hint}
         {@const required = neededFor(field, values)}
         <div class="f">
           <label for={"p-live-" + key}>{field.label}{required ? " *" : ""}</label>
@@ -204,7 +205,7 @@
             <input id={"p-live-" + key} {required} value={values[key] ?? field.default}
               oninput={e => option(key, e.currentTarget.value)} />
           {/if}
-          {#if field.hint}<small class="meta">{field.hint}</small>{/if}
+          {#if hint}<small class="meta">{hint}</small>{/if}
         </div>
       {/each}
     {/if}
@@ -374,8 +375,9 @@
       </div>
     {/if}
     {#if !(classic && profile.llm_engine === "local") && (!catalogue || (provider.running && model?.web_search))}
+      {@const searchHint = catalogue ? catalogue.fields[model.web_search]?.hint : "Для погоды, новостей, курсов и всего свежего. Без него Джарвис знает только то, чему его научили. На бесплатном тарифе Gemini у поиска отдельный жёсткий лимит — если сразу упирается в квоту, попробуйте выключить."}
       <div class="f">
-        <label for="p-web">Поиск в интернете {@html tip("Для погоды, новостей, курсов и всего свежего. Без него Джарвис знает только то, чему его научили. На бесплатном тарифе Gemini у поиска отдельный жёсткий лимит — если сразу упирается в квоту, попробуйте выключить.")}</label>
+        <label for="p-web">Поиск в интернете {#if searchHint}{@html tip(searchHint)}{/if}</label>
         <SettingSelect label="Поиск в интернете" id="p-web" value={profile.web_search} onchange={(next) => onedit({ web_search: next })} />
       </div>
     {/if}

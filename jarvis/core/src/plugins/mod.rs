@@ -104,6 +104,9 @@ pub struct Setting {
     pub kind: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub hint: String,
+    /// Optional per-model descriptions for a shared Realtime profile field.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_hints: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub section: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -196,6 +199,9 @@ fn validate_settings(fields: &[Setting], depth: usize) -> Result<(), String> {
     for (index, s) in fields.iter().enumerate() {
         if !valid_setting_key(&s.key) {
             return Err(format!("settings: некорректный ключ поля «{}»", s.key));
+        }
+        if depth != 0 && !s.model_hints.is_empty() {
+            return Err("model_hints доступен только для полей профиля Realtime".into());
         }
         for rules in [&s.visible_if, &s.required_if] {
             if rules.len()>3 { return Err("Слишком много условий".into()); }
