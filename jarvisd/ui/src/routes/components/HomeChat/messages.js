@@ -32,7 +32,8 @@ export function chatMessages(journal, phase, who = () => "") {
     const date = new Date(turn.ts * 1000);
     if (!Number.isFinite(date.getTime())) continue;
     const day = localDay(date);
-    const time = (turn.fragments ? "Фрагменты без точных границ реплик · " : "") + timeFormat.format(date);
+    const time = timeFormat.format(date);
+    const fragments = Boolean(turn.fragments);
     let id = turn.id;
     if (id == null) {
       const occurrence = timestamps.get(turn.ts) || 0;
@@ -47,20 +48,20 @@ export function chatMessages(journal, phase, who = () => "") {
     const answered = Boolean(turn.answer || turn.error || service);
     if (turn.text) {
       const heard = turn.heard && turn.id != null ? `/api/journal/${turn.id}/heard` : "";
-      rows.push({ key: "me:" + id, kind: "message", text: turn.text, time, answered, heard });
+      rows.push({ key: "me:" + id, kind: "message", text: turn.text, time, fragments, answered, heard });
     } else if (turn.live && !answered) {
       rows.push({ key: "me:" + id, kind: "listening" });
     }
     if (service) {
       rows.push({ key: "service:" + id, kind: "service", text: serviceText(turn, service) });
     } else if (turn.answer) {
-      const delay = !turn.fragments && typeof turn.audio_s === "number" && turn.audio_s > 0 ? `ответ через ${turn.audio_s.toFixed(1)} с · ` : "";
+      const delay = !fragments && typeof turn.audio_s === "number" && turn.audio_s > 0 ? `ответ через ${turn.audio_s.toFixed(1)} с · ` : "";
       const name = who(turn);
-      rows.push({ key: "him:" + id, kind: "answer", answer: turn.answer, time: (name ? name + " · " : "") + delay + time });
+      rows.push({ key: "him:" + id, kind: "answer", answer: turn.answer, fragments, time: (name ? name + " · " : "") + delay + time });
     } else if (turn.live && !answered && turn.text) {
       rows.push({ key: "him:" + id, kind: phase === "speaking" ? "speaking" : "thinking" });
     }
-    if (turn.error) rows.push({ key: "error:" + id, kind: "error", text: turn.error, time });
+    if (turn.error) rows.push({ key: "error:" + id, kind: "error", text: turn.error, time, fragments });
   }
   return rows;
 }
