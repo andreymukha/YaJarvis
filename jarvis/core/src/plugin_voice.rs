@@ -251,6 +251,9 @@ fn session(plugin: &str, params: &Value) -> Option<Arc<PluginVoice>> {
 pub fn on_event(plugin: &str, p: Value) {
     let Some(s) = session(plugin, &p) else { return };
     let kind = p["kind"].as_str().unwrap_or("");
+    if s.readback && !matches!(kind, "audio" | "error" | "closed") {
+        return;
+    }
     let text = p["value"].as_str().unwrap_or("");
     match kind {
         "speech_started" => {
