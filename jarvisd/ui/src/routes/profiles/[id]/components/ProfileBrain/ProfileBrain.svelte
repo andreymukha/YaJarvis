@@ -7,6 +7,18 @@
   import { realtimeDraft, usesOpenAiModel } from "../profileDraft.js";
   import { brainOptions, modelKind } from "./options.js";
 
+  let languages;
+  try { languages = new Intl.DisplayNames(["ru"], { type: "language" }); } catch { /* старый браузер */ }
+
+  function optionLabel(field, value, index) {
+    if (field.key !== model?.language) return value;
+    const code = field.option_ids?.[index] ?? value;
+    if (code === "inherit") return "Как на колонке";
+    if (code === "auto") return "Автоматически";
+    const name = languages?.of(code) || value;
+    return name.charAt(0).toUpperCase() + name.slice(1);
+  }
+
   const effortLabels = { none: "не думать", low: "немного", medium: "средне", high: "долго", xhigh: "очень долго", max: "максимум" };
   const llmPlaceholders = { gemini: "gemini-3.8-flash", grok: "grok-4-1-fast-non-reasoning" };
   const defaultAgentPresets = [
@@ -182,7 +194,7 @@
           <label for={"p-live-" + key}>{field.label}{required ? " *" : ""}</label>
           {#if field.type === "select" || field.type === "bool"}
             <SettingSelect id={"p-live-" + key} label={field.label} value={values[key] ?? field.default}
-              options={field.type === "select" ? field.options.map(o => [o, o]) : undefined}
+              options={field.type === "select" ? field.options.map((o, i) => [o, optionLabel(field, o, i)]) : undefined}
               onchange={v => option(key, v)} />
           {:else if field.type === "number"}
             <input id={"p-live-" + key} type="number" {required} min={field.min} max={field.max}

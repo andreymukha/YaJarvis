@@ -110,9 +110,6 @@
   let provider = $derived(S.realtime_plugins?.find(item => item.id === engine));
   let model = $derived(provider?.catalogue?.models.find(item => item.id === profile.live_model));
   let availableVoices = $derived(provider?.catalogue?.voices[model?.voices]?.items || []);
-  let query = $state("");
-  let matching = $derived(availableVoices.filter(item =>
-    (item.name + " " + item.id).toLowerCase().includes(query.trim().toLowerCase())));
   let selected = $derived(provider ? profile.voice : classic || eleven ? draft.ttsVoice : draft.voice);
   let groups = $derived(voiceGroups(S, classic ? ttsProvider : engine).map((group) => ({
     name: group.name,
@@ -166,7 +163,6 @@
 
   export function configure(nextEngine, provider, available, optionsExist, modelId) {
     if (engine !== nextEngine || ttsProvider !== provider || !available || configuredModel !== modelId) {
-      query = "";
       configuredModel = modelId;
       previewRequest?.abort();
       if (previewRequest) void api("POST", "/api/preview/cancel", {}).catch(() => {});
@@ -292,7 +288,10 @@
       previewTimer = setInterval(poll, 450);
       const response = await api("POST", "/api/preview", { voice: id, engine, ...previewModels(engine), ...override }, { signal: request.signal });
       if (previewRequest === request && !response.interrupted) {
-        notice.finish(response.cached ? "Образец из кеша прозвучал на колонке" : override.sample === "free" ? "Демо прозвучало на колонке" : "Голос записан в кеш и прозвучал на колонке");
+        notice.finish(response.unavailable ? "У голоса нет бесплатного демо и сохранённой пробы"
+          : response.cached ? "Сохранённая проба прозвучала на колонке"
+          : override.sample === "free" ? "Демо прозвучало на колонке"
+          : "Голос записан в кеш и прозвучал на колонке");
       }
     } catch (error) {
       if (!request.signal.aborted && previewRequest === request) notice.finish(error.message, true);
@@ -557,22 +556,18 @@
           <p class="note">У этой модели нет выбора голоса.</p>
         {:else}
           <div class="vgroup">
-            {#if availableVoices.length > 10}
-              <input aria-label="Поиск голоса" type="search" bind:value={query} placeholder="Имя или ID голоса" />
-            {/if}
             {#if !availableVoices.some(item => item.id === selected)}
               <p class="note">Прежний голос недоступен. Выберите совместимый голос.</p>
             {/if}
-            {#if matching.length}
-              {@render options(matching)}
-              {#if model.sample && matching.some(item => item.id === selected)}
-                <button class="btn" type="button" disabled={previewVoice !== null || provider.catalogue.missing.includes(model.id)}
-                  onclick={() => preview(selected, selected, selected, { sample: "generate" })}>
-                  Создать пробу платно · повтор из кеша бесплатно
-                </button>
-              {/if}
-            {:else}
-              <p class="note">Голос не найден.</p>
+            {@render options(availableVoices)}
+            {#if provider.catalogue.voices[model.voices].hint}
+              <small class="meta">{provider.catalogue.voices[model.voices].hint}</small>
+            {/if}
+            {#if model.sample && availableVoices.some(item => item.id === selected)}
+              <button class="btn" type="button" disabled={previewVoice !== null || provider.catalogue.missing.includes(model.id)}
+                onclick={() => preview(selected, selected, selected, { sample: "generate" })}>
+                Создать пробу платно · повтор из кеша бесплатно
+              </button>
             {/if}
           </div>
         {/if}

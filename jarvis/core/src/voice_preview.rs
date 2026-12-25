@@ -120,6 +120,9 @@ impl Previews {
                     duration
                 );
             }
+            Err(error) if error == NO_DEMO => {
+                state.phase = "unavailable";
+            }
             Err(error) if error == INTERRUPTED => {
                 state.phase = "cancelled";
                 log::info!(
@@ -813,6 +816,8 @@ fn provider_wav(bytes: &[u8]) -> Option<Sample> {
     })
 }
 
+pub(crate) const NO_DEMO: &str = "Нет бесплатного демо и сохранённой пробы";
+
 impl Engine {
     fn panel_conflict(&self) -> bool {
         self.music.playing()
@@ -879,15 +884,25 @@ impl Engine {
                     .rt
                     .block_on(provider.request("realtime.preview", params, Duration::from_secs(20)))
                     .map_err(|_| "Провайдер не вернул пробу. Автоматического повтора не будет.")?;
+                if cancelled() {
+                    return Err(INTERRUPTED.into());
+                }
+                if action == SampleAction::Free && result["unavailable"] == true {
+                    return Err(NO_DEMO.into());
+                }
+                if result["failure"] == "download" {
+                    return Err("Не удалось загрузить демо".into());
+                }
+                const INVALID_AUDIO: &str = "Не удалось обработать аудио голосовой пробы";
                 let wav = result["wav_b64"]
                     .as_str()
                     .filter(|v| v.len() <= 384060)
-                    .ok_or("Нет образца. Бесплатная кнопка не запускает генерацию.")?;
+                    .ok_or(INVALID_AUDIO)?;
                 let sample = STANDARD
                     .decode(wav)
                     .ok()
                     .and_then(|b| provider_wav(&b))
-                    .ok_or("Неверный WAV")?;
+                    .ok_or(INVALID_AUDIO)?;
                 // Cache a completed paid sample before playback. Cancelling the speaker
                 // must not require another billable request. A demo never shadows it.
                 if action == SampleAction::Generate {
@@ -907,7 +922,13 @@ impl Engine {
             return Err(INTERRUPTED.into());
         }
         self.previews.phase(seq, "playing", cached);
-        self.play_preview(&sample, cancelled)?;
+        self.play_preview(&sample, cancelled).map_err(|error| {
+            if error == INTERRUPTED {
+                error
+            } else {
+                "Не удалось воспроизвести голосовую пробу на колонке".into()
+            }
+        })?;
         Ok(cached)
     }
 }

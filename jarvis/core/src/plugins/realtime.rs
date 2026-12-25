@@ -221,7 +221,7 @@ impl Manifest {
                     .zip(&s.options)
                     .map(|(id, name)| json!({"id":id,"name":name}))
                     .collect();
-                voices.insert(&m.voices,json!({"items":items,"selected":selected(s,saved),"default":selected(s,&Map::new())}));
+                voices.insert(&m.voices,json!({"items":items,"hint":s.hint,"selected":selected(s,saved),"default":selected(s,&Map::new())}));
             }
             for k in &m.fields {
                 let s = self.field(k).ok()?;
