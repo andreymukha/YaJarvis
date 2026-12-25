@@ -1969,7 +1969,8 @@ impl Engine {
                         }
                     }
                     if let Some(live) = live {
-                        live.input_state(heard, mic_muted, closing || (playback_active && !barge_enabled));
+                        let suppress_echo = hides_answer_echo(barge_enabled, muted_input);
+                        live.input_state(heard, mic_muted, closing || suppress_echo);
                         if mic_muted {
                             let _ = double_talk.reset();
                             feed_silence(&*live, raw.len());
@@ -1982,7 +1983,7 @@ impl Engine {
                                     );
                                 }
                                 feed_silence(&*live, clean.len());
-                            } else if hides_answer_echo(barge_enabled, muted_input) {
+                            } else if suppress_echo {
                                 let _ = double_talk.reset();
                                 feed_silence(&*live, clean.len());
                             } else if playback_active && barge_enabled {
