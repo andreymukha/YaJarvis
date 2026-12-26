@@ -103,6 +103,11 @@ impl St {
         self.keep_replay = false;
         let heard = match self.replay.take() {
             Some(replay) => {
+                // A provider can call a tool before realtime.open returns.
+                // Check here so a failed open and a dropped stream share the guard.
+                if self.live.as_ref()?.dialog().acted() {
+                    return None;
+                }
                 self.hold_echo = replay.echo;
                 self.hold = replay.into_pcm();
                 self.hold_clean.clear();
@@ -4392,7 +4397,6 @@ impl Engine {
                         close(&sess);
                         return None;
                     }
-                    if x.dialog().acted() { self.st.lock().unwrap().replay = None; }
                     if let Some(failure) = x.last_failure() {
                         events.ended("error");
                         x.dialog().finish_turn(&failure.detail);
@@ -6986,6 +6990,20 @@ mod tests {
         let mut st = super::St { holding: true, hold: vec![800; 1600], keep_replay: true, ..Default::default() };
         assert_eq!(st.rewind(), Some(false));
         assert_eq!(st.hold.len(), 1600);
+    }
+
+    #[test]
+    fn spare_does_not_repeat_a_command_if_open_fails_after_a_tool_call() {
+        let now = std::time::Instant::now();
+        let session: std::sync::Arc<dyn crate::session::Session> = SpySession::new(now);
+        let mut st = super::St {
+            holding: true, hold: vec![800; 1600], keep_replay: true, ..Default::default()
+        };
+        super::handoff_initial_audio(&mut st, "provider", &[], now, 0, false, &session);
+        session.dialog().note_tool_call();
+        session.dialog().finish_turn("open failed");
+        assert_eq!(st.rewind(), None);
+        assert!(st.hold.is_empty());
     }
 
     #[test]
