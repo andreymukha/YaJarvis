@@ -2,9 +2,10 @@
   import SettingSelect from "#components/SettingSelect.svelte";
   import { untrack } from "svelte";
   import { api, tip } from "#helpers/core.js";
-  import { S } from "#state/panelState.js";
   import { shownFor, neededFor } from "#helpers/conditions.js";
-  import { realtimeDraft, usesOpenAiModel } from "../profileDraft.js";
+  import { realtimeDraft } from "../realtimeDraft.js";
+  import { S } from "#state/panelState.js";
+  import { usesOpenAiModel } from "../profileDraft.js";
   import { brainOptions, modelKind } from "./options.js";
 
   let languages;
