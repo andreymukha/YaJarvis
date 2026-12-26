@@ -1956,6 +1956,10 @@ impl Engine {
                     let closing = live.as_ref().is_some_and(|session| {
                         session.dialog().close_after_reply_requested() || session.dialog().followups_blocked()
                     });
+                    let suppress_echo = hides_answer_echo(barge_enabled, muted_input);
+                    if let Some(session) = &live {
+                        session.input_state(heard, mic_muted, closing || suppress_echo);
+                    }
                     if let Some(v) = e.human_vad.get() {
                         if live.is_some() && !mic_muted && !closing && !input_locked && !clean.is_empty() {
                             v.feed_multi(&clean, if playback_active { None } else { multi.as_deref() });
@@ -1971,8 +1975,6 @@ impl Engine {
                         }
                     }
                     if let Some(live) = live {
-                        let suppress_echo = hides_answer_echo(barge_enabled, muted_input);
-                        live.input_state(heard, mic_muted, closing || suppress_echo);
                         if mic_muted {
                             let _ = double_talk.reset();
                             feed_silence(&*live, raw.len());
